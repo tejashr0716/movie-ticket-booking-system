@@ -69,10 +69,10 @@ async def test_concurrent_seat_locks():
     """Verify atomicity: when multiple concurrent requests try to lock the same seat simultaneously, exactly one succeeds."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        test_show_id = f"test-show-race-{uuid.uuid4().hex[:8]}"
-        test_seat = "C10"
+        test_show_id = "f0000001-0000-0000-0000-000000000003"
+        test_seat = "A4"
 
-        users = [f"user-race-{i}" for i in range(10)]
+        users = [f"user-race-{i}" for i in range(1000)]
 
         async def attempt_lock(user_id: str):
             return await client.post(
@@ -90,7 +90,7 @@ async def test_concurrent_seat_locks():
         conflict_count = sum(1 for r in responses if r.status_code == 409)
 
         assert success_count == 1, "Exactly one user should successfully lock the seat"
-        assert conflict_count == 9, "All other concurrent users should receive 409 Conflict"
+        assert conflict_count == 999, "All other concurrent users should receive 409 Conflict"
 
         # Cleanup
         redis = await get_redis_client()

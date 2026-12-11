@@ -102,7 +102,7 @@ class PaymentWorker:
     def init_redis(self) -> redis.Redis:
         """Initialize synchronous Redis client for lock deletion."""
         if self._redis_client is None:
-            logger.info("Connecting to Redis at %s...", self.redis_url)
+            logger.info("Connecting to Redis...")
             self._redis_client = redis.Redis.from_url(
                 self.redis_url,
                 decode_responses=True,
@@ -115,7 +115,7 @@ class PaymentWorker:
     def get_postgres_connection(self) -> psycopg2.extensions.connection:
         """Get or reconnect to PostgreSQL database."""
         if self._pg_conn is None or self._pg_conn.closed:
-            logger.info("Connecting to PostgreSQL at %s...", self.postgres_dsn)
+            logger.info("Connecting to PostgreSQL...")
             self._pg_conn = psycopg2.connect(
                 self.postgres_dsn,
                 cursor_factory=DictCursor,
@@ -126,7 +126,7 @@ class PaymentWorker:
 
     def connect_rabbitmq(self) -> BlockingChannel:
         """Connect to RabbitMQ and declare processing queue and dead-letter queue."""
-        logger.info("Connecting to RabbitMQ at %s...", self.amqp_url)
+        logger.info("Connecting to RabbitMQ...")
         params = pika.URLParameters(self.amqp_url)
         params.heartbeat = 60
         params.blocked_connection_timeout = 300
@@ -185,12 +185,20 @@ class PaymentWorker:
         )
         return self._rmq_channel
 
-    def release_redis_lock(self, show_id: str, seat_number: str) -> None:
-        """Immediately delete the Redis lock for the confirmed/handled seat."""
+    def release_redis_lock(self, show_id: str, seat_number: str, user_id: str) -> None:
+        """Release the processing user’s lock if it is still owned by that user."""
         lock_key = f"seat_lock:{show_id}:{seat_number}"
         try:
             r = self.init_redis()
-            deleted = r.delete(lock_key)
+            deleted = r.eval(
+                """
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
+                    return redis.call('DEL', KEYS[1])
+                end
+                return 0
+                """,
+                1, lock_key, user_id,
+            )
             if deleted:
                 logger.info("Successfully deleted Redis lock key: %s", lock_key)
             else:
@@ -656,7 +664,8 @@ class PaymentWorker:
             # On successful transaction:
             # 1. Immediately delete the Redis lock for all seats
             for s in seats_to_release:
-                self.release_redis_lock(show_id=show_id, seat_number=s)
+                if result["status"] == "SUCCESS":
+                    self.release_redis_lock(show_id=show_id, seat_number=s, user_id=user_id)
 
             # 2. Acknowledge message from queue
             ch.basic_ack(delivery_tag=delivery_tag)
@@ -668,7 +677,7 @@ class PaymentWorker:
 
         except (InsufficientFundsError, WalletNotFoundError, DoubleBookingAttemptError) as client_err:
             logger.error("Financial processing failed: %s", client_err)
-            if show_id and seats_to_release:
+            if user_id and show_id and seats_to_release:
                 for s in seats_to_release:
                     self.record_booking_failure(
                         booking_id=booking_id,
@@ -676,7 +685,7 @@ class PaymentWorker:
                         seat_number=s,
                         reason=str(client_err),
                     )
-                    self.release_redis_lock(show_id=show_id, seat_number=s)
+                    self.release_redis_lock(show_id=show_id, seat_number=s, user_id=user_id)
 
             # Send to dead-letter queue and acknowledge from original queue
             self.send_to_dlq(
@@ -689,7 +698,7 @@ class PaymentWorker:
 
         except Exception as unhandled_exc:
             logger.exception("Unexpected error processing payment event: %s", unhandled_exc)
-            if show_id and seats_to_release:
+            if user_id and show_id and seats_to_release:
                 for s in seats_to_release:
                     self.record_booking_failure(
                         booking_id=booking_id,
@@ -697,7 +706,7 @@ class PaymentWorker:
                         seat_number=s,
                         reason=str(unhandled_exc),
                     )
-                    self.release_redis_lock(show_id=show_id, seat_number=s)
+                    self.release_redis_lock(show_id=show_id, seat_number=s, user_id=user_id)
 
             # Forward to DLQ and ack or nack
             try:

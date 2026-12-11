@@ -1,3 +1,9 @@
+from contextlib import closing
+
+import psycopg2
+from starlette.concurrency import run_in_threadpool
+
+from app.config import settings
 from fastapi import APIRouter, Depends, HTTPException, status
 from app.schemas.seat import (
     SeatLockRequest,
@@ -7,6 +13,17 @@ from app.schemas.seat import (
 from app.services.cache import CacheService, get_cache_service
 
 router = APIRouter(prefix="/seats", tags=["Seat Reservations"])
+
+
+def _is_booked(show_id: str, seat_number: str) -> bool:
+    with closing(psycopg2.connect(settings.postgres_dsn, connect_timeout=2)) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM show_seats WHERE show_id = %s AND seat_number = %s",
+                (show_id, seat_number),
+            )
+            row = cursor.fetchone()
+    return row is not None and row[0] == "BOOKED"
 
 
 @router.post(
@@ -38,33 +55,16 @@ async def lock_seat(
     cache_service: CacheService = Depends(get_cache_service),
 ) -> SeatLockResponse:
     """Acquires a 5-minute atomic lock on the specified seat."""
-    import psycopg2
-    from app.config import settings
-
-    # 1. First check if seat is already permanently BOOKED in PostgreSQL
     try:
-        conn = psycopg2.connect(settings.postgres_dsn)
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT status FROM show_seats
-                    WHERE show_id = %s AND seat_number = %s;
-                    """,
-                    (request.show_id, request.seat_number),
-                )
-                row = cur.fetchone()
-                if row and row[0] == "BOOKED":
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"Seat {request.seat_number} is already booked and confirmed.",
-                    )
-        conn.close()
-    except HTTPException:
-        raise
-    except Exception as db_err:
-        # If DB check encounters error, log and proceed to Redis lock
-        pass
+        booked = await run_in_threadpool(_is_booked, request.show_id, request.seat_number)
+    except psycopg2.Error:
+        booked = False  # Keep temporary holds available while PostgreSQL is unavailable.
+
+    if booked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Seat {request.seat_number} is already booked and confirmed.",
+        )
 
     # 2. Acquire Redis 5-minute atomic lock (SET EX NX)
     acquired, expires_at, ttl = await cache_service.acquire_seat_lock(
@@ -110,15 +110,12 @@ async def unlock_seat(
     cache_service: CacheService = Depends(get_cache_service),
 ):
     """Releases a seat lock in Redis if held by the requesting user."""
-    is_locked, locked_by, ttl_seconds, expires_at = await cache_service.get_seat_lock_status(
+    released = await cache_service.release_seat_lock(
         show_id=request.show_id,
         seat_number=request.seat_number,
+        user_id=request.user_id,
     )
-    if is_locked and locked_by == request.user_id:
-        await cache_service.release_seat_lock(
-            show_id=request.show_id,
-            seat_number=request.seat_number,
-        )
+    if released:
         try:
             from app.services.live_server import live_manager
             await live_manager.broadcast({

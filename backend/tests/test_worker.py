@@ -158,7 +158,7 @@ def test_on_message_success_flow(mock_worker):
             idempotency_key="IDEM-TEST-ACK",
             booking_id="bkg-1",
         )
-        mock_release_lock.assert_called_once_with(show_id="show-1", seat_number="A1")
+        mock_release_lock.assert_called_once_with(show_id="show-1", seat_number="A1", user_id="usr-1")
         mock_channel.basic_ack.assert_called_once_with(delivery_tag=42)
 
 
@@ -193,6 +193,6 @@ def test_on_message_insufficient_funds_flow(mock_worker):
             seat_number="A1",
             reason="Insufficient funds",
         )
-        mock_release_lock.assert_called_once_with(show_id="show-1", seat_number="A1")
+        mock_release_lock.assert_called_once_with(show_id="show-1", seat_number="A1", user_id="usr-broke")
         mock_send_dlq.assert_called_once()
         mock_channel.basic_ack.assert_called_once_with(delivery_tag=101)

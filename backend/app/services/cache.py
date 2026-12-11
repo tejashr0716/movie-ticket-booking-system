@@ -15,6 +15,19 @@ _redis_client: Optional[Redis] = None
 _redis_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
+def _create_redis_client() -> Redis:
+    pool = aioredis.BlockingConnectionPool.from_url(
+        settings.redis_dsn,
+        encoding="utf-8",
+        decode_responses=True,
+        max_connections=64,
+        timeout=5,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+    return aioredis.Redis.from_pool(pool)
+
+
 async def init_redis() -> Redis:
     """Initialize Redis connection pool during application startup."""
     global _redis_client, _redis_loop
@@ -24,13 +37,8 @@ async def init_redis() -> Redis:
         current_loop = None
 
     if _redis_client is None or (_redis_loop is not None and (_redis_loop.is_closed() or _redis_loop is not current_loop)):
-        logger.info(f"Connecting to Redis at {settings.redis_dsn}...")
-        _redis_client = aioredis.from_url(
-            settings.redis_dsn,
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=5,
-        )
+        logger.info("Connecting to Redis...")
+        _redis_client = _create_redis_client()
         _redis_loop = current_loop
         try:
             await _redis_client.ping()
@@ -73,12 +81,7 @@ async def get_redis_client() -> Redis:
         or _redis_loop.is_closed()
         or _redis_loop is not current_loop
     ):
-        _redis_client = aioredis.from_url(
-            settings.redis_dsn,
-            encoding="utf-8",
-            decode_responses=True,
-            socket_connect_timeout=5,
-        )
+        _redis_client = _create_redis_client()
         _redis_loop = current_loop
     return _redis_client
 
